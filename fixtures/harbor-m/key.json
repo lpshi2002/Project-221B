@@ -1,0 +1,16 @@
+{
+  "id": "harbor",
+  "title": "청해물류 항만사무소 현금 도난 (가상)",
+  "question": "금고의 현금을 가져간 사람은 누구일 가능성이 가장 높은가?",
+  "options": {"a": "강도윤", "b": "문세라", "c": "오태민", "d": "한지우"},
+  "answer": "c",
+  "decisive": [
+    {"source": "records/calls.csv", "match": "2026-03-14 22:31", "why": "집에 있었다는 오태민의 전화가 사무소 기지국(항만3)에 접속했다. 강도윤의 전화는 신도시2에 있었다."},
+    {"source": "statements/oh_taemin.txt", "match": "집에서 나오지 않았고", "why": "통화 기록과 충돌하는 알리바이 진술"},
+    {"source": "statements/oh_taemin.txt", "match": "2층 복도 카메라도 꺼져 있었다면서요", "why": "공개되지 않은 녹화 공백을 알고 있다"},
+    {"source": "incident_report.txt", "match": "누구에게도 알리지 않았다", "why": "녹화 공백이 비공개였다는 근거"},
+    {"source": "records/access.csv", "match": "2026-03-14 22:12", "why": "강도윤의 출입증 B-104가 재무실에 쓰였지만 강도윤은 신도시에 있었다. 출입증은 자리에 걸려 있어 누구나 쓸 수 있었다."},
+    {"source": "statements/seo_youngsook.txt", "match": "팀장님 또 번호 붙여 놓으셨네", "why": "오태민이 비밀번호 메모를 봤다. 문세라는 3월 9일부터 근무해 메모(3월 6일 파쇄)를 볼 수 없었다."}
+  ],
+  "false_statements": ["오태민: 그날 밤 집에서 나오지 않았다", "오태민: 강도윤의 출입증 위치를 모른다", "오태민: 금고 비밀번호를 전혀 모른다"]
+}

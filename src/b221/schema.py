@@ -108,7 +108,10 @@ class Verdict(_Strict):
     confidence: float = Field(ge=0, le=1)
     reasoning: str
     key_evidence: list[KeyEvidence] = Field(min_length=1)
+    candidates: dict[str, str] = Field(default_factory=dict, description="Open cases only (no options given): your own "
+                                       "candidate answers, letter -> name exactly as the sources spell it. "
+                                       "answer and hypotheses then refer to these letters")
     hypotheses: list[Hypothesis] = Field(default_factory=list)
-    challenges: list[Challenge] = Field(default_factory=list)
+    challenges: list[Challenge] = Field(default_factory=list, description="Legacy: written by the removed 'full' method. Leave empty")
     speculation: list[str] = Field(default_factory=list, description="Claims not backed by evidence, labelled as such")
     missing_evidence: list[str] = Field(default_factory=list, description="What would settle it (required if insufficient)")

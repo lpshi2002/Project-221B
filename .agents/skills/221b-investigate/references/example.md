@@ -1,13 +1,13 @@
-# 작은 완성 예시 (method: full)
+# 작은 완성 예시 (method: structured)
 
-형식을 보여 주는 예시다. 실제 사건은 훨씬 길고 증거도 많다. 이 예시는 `tests/test_checks.py`의 픽스처와 같으며 게이트를 통과한다.
+형식을 보여 주는 예시다. 실제 사건은 훨씬 길고 증거도 많다. 이 예시는 `tests/test_checks.py`의 픽스처에서 반론 부분을 뺀 것이며 게이트를 통과한다.
 
 ## case.json (발췌)
 
 ```json
 {
   "id": "t-1",
-  "method": "full",
+  "method": "structured",
   "options": {
     "a": "Mrs. Hale",
     "b": "Tom",
@@ -119,7 +119,7 @@
 ```json
 {
   "case_id": "t-1",
-  "method": "full",
+  "method": "structured",
   "answer": "b",
   "confidence": 0.7,
   "reasoning": "Clay places Tom at the window.",
@@ -179,29 +179,6 @@
       "status": "eliminated",
       "likelihood": 0.05
     }
-  ],
-  "challenges": [
-    {
-      "target": "b",
-      "check": "attack",
-      "attack": "clay proves presence, not guilt",
-      "evidence": [
-        "E3"
-      ],
-      "survived": true,
-      "resolution": "no one else has physical trace"
-    },
-    {
-      "target": "b",
-      "check": "anomaly",
-      "attack": "Tom's guilt leaves Mrs. Hale's false alibi unexplained",
-      "evidence": [
-        "E1",
-        "E2"
-      ],
-      "survived": true,
-      "resolution": "a false alibi shows a lie, not the window; nothing ties her to the garden"
-    }
   ]
 }
 ```
@@ -211,7 +188,5 @@
 - E3 인용은 `...`로 떨어진 두 구절을 이었다. 순서가 원문과 같아야 한다.
 - E1의 `does_not_show`처럼 증거가 **증명하지 않는 것**을 적어 두면, 거짓 알리바이(C1)를 곧바로 범행 증거로 오독하지 않게 된다. 그래서 (a)는 `eliminated`가 아니라 `viable`이다.
 - (c)는 반대 증거(E4)가 있으므로 `eliminated`를 쓸 수 있다.
-- 반론 검사는 "진흙은 현장에 있었다는 것만 보여 준다"로 유력 가설을 공격했고, 다른 용의자에게는 물리적 흔적이 없어 가설이 버텼다.
 - E2(문 닫은 빵집)와 E3(창 밑 진흙)은 평범한 경위로 설명되지 않는 **이상 사실**이라 `anomaly: true`다. 가설마다 설명하지 못하는 이상 사실을 `unexplained`에 적는다. (a)는 진흙을, (b)는 거짓 알리바이를 설명하지 못한다.
-- 유력 가설 (b)가 남긴 이상 사실(E2)은 `check: "anomaly"` 반론으로 따로 공격했다. 거짓 알리바이는 거짓말을 보여 줄 뿐 창문과 이어지지 않아 가설이 버텼다.
 - `expected_missing`에는 원문이 그 흔적을 **부정**하는지 **언급하지 않는지**를 구분해 적는다. 언급이 없는 것은 약한 반대 근거다.

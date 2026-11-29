@@ -25,15 +25,19 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def fragments(quote: str) -> list[str]:
+    """The normalised pieces of a quote, split on ellipses."""
+    return [f for f in (f.strip(' "-,.;:') for f in _ELLIPSIS.split(normalize(quote))) if f]
+
+
 def is_grounded(quote: str, source: str) -> bool:
     """True if the quote's fragments (split on ellipses) appear in order in source."""
     haystack = normalize(source)
     pos = 0
-    fragments = [f.strip(' "-,.;:') for f in _ELLIPSIS.split(normalize(quote))]
-    fragments = [f for f in fragments if f]
-    if not fragments:
+    frags = fragments(quote)
+    if not frags:
         return False
-    for frag in fragments:
+    for frag in frags:
         idx = haystack.find(frag, pos)
         if idx < 0:
             return False
@@ -48,6 +52,8 @@ class Report:
     ungrounded: list[str] = field(default_factory=list)
     dangling: list[str] = field(default_factory=list)
     knowledge: list[str] = field(default_factory=list)  # common_knowledge claims, not grounded in the text
+    coverage: dict[str, str] = field(default_factory=dict)  # casefile: segments reviewed per source kind
+    assumptions: int = 0  # casefile: assumption steps the conclusion rests on
 
     @property
     def ok(self) -> bool:
@@ -109,15 +115,35 @@ def check_case_model(cm: CaseModel, text: str, report: Report) -> dict[str, str]
     return {e.id: e.kind for e in cm.evidence}
 
 
-def check_verdict(v: Verdict, case: dict, evidence: dict[str, str] | None, report: Report,
-                  anomalies: set[str] = frozenset()) -> None:
-    options = set(case["options"])
+def answer_space(v, case: dict, report: Report) -> set[str]:
+    """The letters an answer may take: the case's options, or in an open case the detective's own candidates."""
+    if "options" in case:
+        if v.candidates:
+            report.errors.append("verdict.candidates: this case gives options; leave candidates empty")
+        return set(case["options"])
+    if not v.candidates:
+        report.errors.append("verdict.candidates: this case gives no options; list your own candidates (letter -> name)")
+    elif v.method != "baseline" and len(v.candidates) < 2:
+        report.errors.append("verdict.candidates: weigh at least two candidates")
+    for letter, name in v.candidates.items():
+        if not re.fullmatch("[a-z]", letter) or not name.strip():
+            report.errors.append(f"verdict.candidates: {letter!r} -> {name!r} must be a single letter and a name")
+    return set(v.candidates)
+
+
+def check_answer(v, case: dict, options: set[str], report: Report) -> None:
     if v.case_id != case["id"]:
         report.errors.append(f"verdict.case_id {v.case_id!r} != {case['id']!r}")
     if v.answer != "insufficient" and v.answer not in options:
         report.errors.append(f"verdict.answer {v.answer!r} not in options {sorted(options)}")
     if v.answer == "insufficient" and not v.missing_evidence:
         report.errors.append("verdict: 'insufficient' requires missing_evidence")
+
+
+def check_verdict(v: Verdict, case: dict, evidence: dict[str, str] | None, report: Report,
+                  anomalies: set[str] = frozenset()) -> None:
+    options = answer_space(v, case, report)
+    check_answer(v, case, options, report)
 
     for i, k in enumerate(v.key_evidence):
         if k.common_knowledge or (evidence or {}).get(k.id) == "common_knowledge":
@@ -130,14 +156,19 @@ def check_verdict(v: Verdict, case: dict, evidence: dict[str, str] | None, repor
             else:
                 report.check_refs(f"verdict.key_evidence[{i}]", [k.id], evidence)
 
-    if v.method == "baseline":
-        return
+    if v.method != "baseline":
+        check_hypotheses(v, options, set(evidence or {}), anomalies, report, require_challenge=v.method == "full")
+
+
+def check_hypotheses(v, options: set[str], evidence: set[str], anomalies: set[str], report: Report,
+                     require_challenge: bool) -> None:
+    """Hypothesis and challenge rules shared by every method that writes them."""
     covered = [h.option for h in v.hypotheses]
     if sorted(covered) != sorted(options):
         report.errors.append(f"verdict.hypotheses must cover each option once: got {covered}, need {sorted(options)}")
     for h in v.hypotheses:
-        report.check_refs(f"verdict.hypotheses[{h.option}].supporting", h.supporting, set(evidence or {}))
-        report.check_refs(f"verdict.hypotheses[{h.option}].refuting", h.refuting, set(evidence or {}))
+        report.check_refs(f"verdict.hypotheses[{h.option}].supporting", h.supporting, evidence)
+        report.check_refs(f"verdict.hypotheses[{h.option}].refuting", h.refuting, evidence)
         for ref in h.unexplained:
             if ref not in anomalies:
                 report.errors.append(f"verdict.hypotheses[{h.option}].unexplained: {ref!r} is not anomaly evidence")
@@ -147,14 +178,18 @@ def check_verdict(v: Verdict, case: dict, evidence: dict[str, str] | None, repor
     if v.answer != "insufficient" and leading != [v.answer]:
         report.errors.append(f"verdict: exactly one leading hypothesis must match answer {v.answer!r}, got {leading}")
     for i, c in enumerate(v.challenges):
-        report.check_refs(f"verdict.challenges[{i}]", c.evidence, set(evidence or {}))
-    if v.method == "full" and v.answer != "insufficient" and not any(c.target == v.answer for c in v.challenges):
-        report.errors.append("verdict: method 'full' requires at least one challenge against the answer")
+        report.check_refs(f"verdict.challenges[{i}]", c.evidence, evidence)
+    if require_challenge and v.answer != "insufficient" and not any(c.target == v.answer for c in v.challenges):
+        report.errors.append(f"verdict: method {v.method!r} requires at least one challenge against the answer")
 
 
 def validate(case_dir: Path, log: bool = True) -> Report:
     report = Report()
     case = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    if case["method"] == "casefile":
+        from . import casefile  # imported here: casefile builds on this module
+        casefile.validate(case_dir, case, report)
+        return _logged(case_dir, report, log)
     verdict = _load(case_dir / "verdict.json", Verdict, report)
 
     if verdict is not None and verdict.method != case["method"]:
@@ -169,6 +204,10 @@ def validate(case_dir: Path, log: bool = True) -> Report:
     if verdict is not None:
         check_verdict(verdict, case, evidence, report, anomalies)
 
+    return _logged(case_dir, report, log)
+
+
+def _logged(case_dir: Path, report: Report, log: bool) -> Report:
     if log:
         entry = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "ok": report.ok, **asdict(report)}
         with (case_dir / "validation_log.jsonl").open("a", encoding="utf-8") as f:

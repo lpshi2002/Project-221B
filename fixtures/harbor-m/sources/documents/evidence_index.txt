@@ -1,0 +1,9 @@
+추가 확보 자료 목록 — 2026-03-18
+1. records/calls_0301_0313.csv
+관계자 다섯 명(010-5550-0100~0104)의 3월 1일부터 13일까지 통화 내역. 열 구성은 records/calls.csv와 같다.
+2. records/access_0301_0313.csv
+3월 1일부터 13일까지의 출입 기록 전체. 열 구성은 records/access.csv와 같다.
+3. records/card_corporate.csv
+3월 1일부터 15일까지의 법인 카드 사용 내역. 열: 일시, 카드 끝 네 자리, 사용자, 가맹점, 금액.
+4. 진술 조서 12건(statements 폴더)과 문서 7건(documents 폴더).
+3월 14일의 통화와 출입 기록은 기존 records/calls.csv, records/access.csv를 그대로 쓴다.

@@ -184,3 +184,27 @@ def test_report_renders_validated_outputs(case_dir):
     assert "(b) Tom" in text and "확신도 0.70" in text
     assert "⚠ **C1**" in text and "| (c) Ann | 제외 |" in text and "버팀" in text
     assert "공격 [설명 안 된 이상 사실]" in text and "있어야 하는데 없는 흔적" in text and "이상 사실]" in text
+
+
+def test_open_case_answers_from_the_detectives_own_candidates(tmp_path):
+    case = {k: v for k, v in CASE.items() if k != "options"} | {"method": "baseline"}
+    (tmp_path / "case.json").write_text(json.dumps(case), encoding="utf-8")
+    v = {"case_id": "t-1", "method": "baseline", "answer": "a", "confidence": 0.7, "reasoning": "clay",
+         "key_evidence": [{"quote": "caked in red clay", "why": "places him at the window"}]}
+    (tmp_path / "verdict.json").write_text(json.dumps(v), encoding="utf-8")
+    assert any("list your own candidates" in e for e in checks.validate(tmp_path, log=False).errors)
+    (tmp_path / "verdict.json").write_text(json.dumps(v | {"candidates": {"a": "Tom the gardener"}}), encoding="utf-8")
+    assert checks.validate(tmp_path).ok
+    puzzle = Puzzle(id="t-1", title="Window", text=TEXT, options=CASE["options"], answer="b")
+    scored = score_case(tmp_path, puzzle)  # "Tom the gardener" is option (b) Tom
+    assert (scored.answer, scored.correct, scored.truth_listed) == ("b", True, True)
+    assert score_case(tmp_path, puzzle, {"Tom the gardener": "none"}).answer == "none"
+
+
+def test_ambiguous_names_are_left_for_manual_matching():
+    from b221.score import match_option
+    options = {"a": "Simon Plympton", "b": "Susan Plympton", "c": "Dr. Edgar Newton"}
+    assert match_option("Susan Plympton", options) == "b"
+    assert match_option("Newton", options) == "c"
+    assert match_option("Plympton", options) is None
+    assert match_option("the pawnbroker", options) is None

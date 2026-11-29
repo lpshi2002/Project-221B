@@ -1,0 +1,489 @@
+"""Case file: the detective's external memory (prototype-221B.md §13, Phase A base).
+
+A case too large for one context window is worked the way investigators work a
+file. The originals stay untouched under ``sources/`` and are split into
+segments that are reviewed one at a time. What the detective learns goes into
+``casefile/``:
+
+- ``sources.json``  manifest: every source with its hash, and its segments
+- ``evidence.jsonl`` evidence records, each checked against its source by code
+  and given a location (file + lines, or table + row)
+- ``ledger.jsonl``  which segments have been reviewed
+- ``memos.jsonl``   working notes: people, contradictions, hypotheses, open questions
+
+Reasoning then runs on the case file instead of the raw sources, and a fresh
+session can pick the work up from ``b221 status``.
+"""
+
+import csv
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, ValidationError
+
+from .checks import Report, answer_space, check_answer, check_hypotheses, fragments, normalize
+from .schema import Challenge, Hypothesis, Reliability, _Strict
+
+SEG_WORDS = 700  # a text segment closes once it holds this many words
+SEG_ROWS = 200
+TEXT_SUFFIXES = {".txt", ".md"}
+
+
+class Item(_Strict):
+    """One piece of evidence as the detective submits it; code adds the ID and the location."""
+
+    kind: Literal["claim", "record", "observation", "common_knowledge"] = Field(
+        description="claim: something a person asserts (may be false). record: a system-logged row (call, badge, payment). "
+        "observation: what an investigator or report found. common_knowledge: a general fact not in the sources")
+    quote: str | None = Field(None, description="Text sources: verbatim excerpt from the segment ('...' joins fragments). "
+                              "common_knowledge: the general fact. Leave empty for table rows")
+    row: int | None = Field(None, description="Table sources: the row number shown by `b221 read`")
+    fields: dict[str, str] = Field(default_factory=dict, description="Table sources: the cells you rely on, column -> value as shown")
+    speaker: str | None = Field(None, description="Who asserts it — required for claims")
+    people: list[str] = Field(default_factory=list, description="Names this evidence is about; use one spelling per person")
+    time: str | None = Field(None, description="When it happened, as the source says it")
+    when: str | None = Field(None, pattern=r"^(\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}$",
+                             description="The same moment normalised to 'YYYY-MM-DD HH:MM' or 'HH:MM', if the source is that precise")
+    reliability: Reliability
+    shows: str = Field(description="What this evidence tells us")
+    does_not_show: str = Field(description="What it does NOT establish — guards against over-reading")
+    anomaly: bool = Field(False, description="A surprising fact that ordinary events don't explain")
+
+
+class Record(Item):
+    id: str = Field(pattern=r"^E\d+$")
+    source: str | None = None
+    segment: str | None = None
+    lines: tuple[int, int] | None = None
+
+
+class Batch(_Strict):
+    """What `b221 record` takes: the evidence found in one segment."""
+
+    segment: str | None = Field(None, description="The segment reviewed; omit only for a batch of common_knowledge items")
+    evidence: list[Item] = Field(default_factory=list)
+    note: str = Field("", description="One line on what the segment contained; required when it yields no evidence")
+
+
+class MemoIn(_Strict):
+    kind: Literal["person", "contradiction", "hypothesis", "question", "todo", "summary"]
+    subject: str | None = Field(None, description="Person or topic this memo is about")
+    text: str
+    evidence: list[str] = Field(default_factory=list, description="Evidence IDs the memo rests on")
+    resolves: list[str] = Field(default_factory=list, description="IDs of earlier question/todo memos this one settles")
+
+
+class Memo(MemoIn):
+    id: str = Field(pattern=r"^M\d+$")
+
+
+class Step(_Strict):
+    id: str = Field(pattern=r"^S\d+$")
+    kind: Literal["fact", "inference", "assumption"] = Field(
+        description="fact: read directly off evidence. inference: follows from evidence and earlier steps. "
+        "assumption: not established by any evidence")
+    claim: str
+    evidence: list[str] = Field(default_factory=list, description="Evidence IDs this step rests on")
+    steps: list[str] = Field(default_factory=list, description="Earlier step IDs this step builds on")
+
+
+class FileVerdict(_Strict):
+    case_id: str
+    method: Literal["casefile"]
+    answer: str = Field(pattern=r"^([a-z]|insufficient)$")
+    confidence: float = Field(ge=0, le=1)
+    steps: list[Step] = Field(min_length=1, description="The chain of reasoning; the last step states the conclusion")
+    key_evidence: list[str] = Field(min_length=1, max_length=5, description="Evidence IDs the conclusion depends on most")
+    candidates: dict[str, str] = Field(default_factory=dict, description="Open cases only (no options given): your own "
+                                       "candidate answers, letter -> name exactly as the sources spell it. "
+                                       "answer and hypotheses then refer to these letters")
+    hypotheses: list[Hypothesis]
+    challenges: list[Challenge] = Field(default_factory=list, description="Legacy: leave empty")
+    speculation: list[str] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+
+
+# ---- sources ---------------------------------------------------------------
+
+def _dir(case_dir: Path) -> Path:
+    return case_dir / "casefile"
+
+
+def _jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _append(path: Path, entries: list[dict]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def text_lines(path: Path) -> list[tuple[int, str]]:
+    return list(enumerate(path.read_text(encoding="utf-8").splitlines(), start=1))
+
+
+def table_rows(path: Path) -> tuple[list[str], list[dict]]:
+    with path.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        return list(reader.fieldnames or []), list(reader)
+
+
+def _scan(case_dir: Path) -> dict:
+    """Describe sources/ as it is now: one entry per file, plus its segments."""
+    root = case_dir / "sources"
+    sources, segments = [], []
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.name.startswith(".")):
+        rel = path.relative_to(root)
+        sid = "-".join(rel.with_suffix("").parts)
+        entry = {"id": sid, "path": str(rel), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        bounds = []
+        if path.suffix in TEXT_SUFFIXES:
+            lines = text_lines(path)
+            entry |= {"kind": "text", "units": len(lines)}
+            start, words = 1, 0
+            for no, text in lines:
+                words += len(text.split())
+                if words >= SEG_WORDS:
+                    bounds.append((start, no))
+                    start, words = no + 1, 0
+            if start <= len(lines):
+                bounds.append((start, len(lines)))
+        elif path.suffix == ".csv":
+            columns, rows = table_rows(path)
+            entry |= {"kind": "table", "units": len(rows), "columns": columns}
+            bounds = [(a, min(a + SEG_ROWS - 1, len(rows))) for a in range(1, len(rows) + 1, SEG_ROWS)]
+        else:
+            raise ValueError(f"sources/{rel}: unsupported format {path.suffix!r} (text: .txt .md, table: .csv)")
+        sources.append(entry)
+        segments += [{"id": f"{sid}#{i}", "source": sid, "start": a, "end": b} for i, (a, b) in enumerate(bounds, start=1)]
+    if len({s["id"] for s in sources}) != len(sources):
+        raise ValueError("two source files map to the same ID; rename one")
+    return {"sources": sources, "segments": segments}
+
+
+def ingest(case_dir: Path) -> dict:
+    """Build the manifest. Sources may not change once evidence has been recorded against them."""
+    manifest = _scan(case_dir)
+    path = _dir(case_dir) / "sources.json"
+    if path.exists() and _jsonl(_dir(case_dir) / "evidence.jsonl"):
+        old = {s["id"]: s["sha256"] for s in json.loads(path.read_text(encoding="utf-8"))["sources"]}
+        if old != {s["id"]: s["sha256"] for s in manifest["sources"]}:
+            raise ValueError("sources changed after evidence was recorded; start a new case folder instead")
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+class CaseFile:
+    def __init__(self, case_dir: Path):
+        self.case_dir = case_dir
+        self.dir = _dir(case_dir)
+        manifest = json.loads((self.dir / "sources.json").read_text(encoding="utf-8"))
+        self.sources = {s["id"]: s for s in manifest["sources"]}
+        self.segments = {s["id"]: s for s in manifest["segments"]}
+
+    def path(self, source_id: str) -> Path:
+        return self.case_dir / "sources" / self.sources[source_id]["path"]
+
+    def records(self) -> list[dict]:
+        return _jsonl(self.dir / "evidence.jsonl")
+
+    def memos(self) -> list[dict]:
+        return _jsonl(self.dir / "memos.jsonl")
+
+    def reviewed(self) -> set[str]:
+        return {e["segment"] for e in _jsonl(self.dir / "ledger.jsonl")}
+
+    def lines(self, source_id: str, start: int, end: int) -> list[tuple[int, str]]:
+        return [(no, t) for no, t in text_lines(self.path(source_id)) if start <= no <= end]
+
+    def location(self, rec: dict) -> str:
+        if rec.get("source") is None:
+            return "상식"
+        path = f"sources/{self.sources[rec['source']]['path']}"
+        if rec.get("row") is not None:
+            return f"{path} 행 {rec['row']}"
+        a, b = rec["lines"]
+        return f"{path}:{a}" if a == b else f"{path}:{a}-{b}"
+
+
+def locate(quote: str, lines: list[tuple[int, str]]) -> tuple[int, int] | None:
+    """Line span of a quote within numbered lines, or None if it is not there verbatim."""
+    hay, starts = "", []
+    for no, text in lines:
+        norm = normalize(text)
+        if norm:
+            hay += " " if hay else ""
+            starts.append((len(hay), no))
+            hay += norm
+    frags = fragments(quote)
+    if not frags:
+        return None
+    pos, first, last = 0, None, 0
+    for frag in frags:
+        idx = hay.find(frag, pos)
+        if idx < 0:
+            return None
+        first = idx if first is None else first
+        pos = idx + len(frag)
+        last = pos - 1
+    return tuple(max(no for start, no in starts if start <= off) for off in (first, last))
+
+
+def _ground(cf: CaseFile, item: dict, source_id: str, start: int, end: int) -> tuple[dict, str | None]:
+    """Check one item against its source span. Returns (location fields, error)."""
+    src = cf.sources[source_id]
+    if src["kind"] == "text":
+        if not item.get("quote"):
+            return {}, "text evidence needs a quote"
+        span = locate(item["quote"], cf.lines(source_id, start, end))
+        if span is None:
+            return {}, f"quote not found verbatim in {source_id} lines {start}-{end}: {item['quote'][:80]!r}"
+        return {"lines": list(span)}, None
+    row, cells = item.get("row"), item.get("fields") or {}
+    if row is None or not cells:
+        return {}, "table evidence needs row and fields"
+    if not start <= row <= end:
+        return {}, f"row {row} is outside {source_id} rows {start}-{end}"
+    actual = table_rows(cf.path(source_id))[1][row - 1]
+    wrong = [f"{k}={v!r} (source has {actual.get(k)!r})" for k, v in cells.items() if (actual.get(k) or "").strip() != v.strip()]
+    if wrong:
+        return {}, f"{source_id} row {row} does not match: {'; '.join(wrong)}"
+    return {"quote": "; ".join(f"{k}={v}" for k, v in cells.items())}, None
+
+
+# ---- writing to the case file ---------------------------------------------
+
+def record(case_dir: Path, batch_path: Path) -> tuple[list[str], list[str]]:
+    """Append one segment's evidence. All-or-nothing: returns (new IDs, errors)."""
+    cf = CaseFile(case_dir)
+    try:
+        batch = Batch.model_validate_json(batch_path.read_text(encoding="utf-8"))
+    except ValidationError as e:
+        return [], [f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()]
+    errors, out = [], []
+    seg = cf.segments.get(batch.segment) if batch.segment else None
+    if batch.segment and seg is None:
+        errors.append(f"unknown segment {batch.segment!r} — see `b221 status`")
+    if not batch.evidence and not batch.note:
+        errors.append("a batch without evidence needs a note saying what the segment contained")
+    next_id = len(cf.records()) + 1
+    for i, item in enumerate(batch.evidence):
+        data = item.model_dump()
+        where = f"evidence[{i}]"
+        if item.kind == "claim" and not item.speaker:
+            errors.append(f"{where}: a claim needs a speaker")
+        if item.kind == "common_knowledge":
+            if not item.quote:
+                errors.append(f"{where}: common_knowledge needs the fact in quote")
+            loc = {}
+        elif seg is None:
+            errors.append(f"{where}: only common_knowledge may be recorded without a segment")
+            continue
+        else:
+            loc, err = _ground(cf, data, seg["source"], seg["start"], seg["end"])
+            if err:
+                errors.append(f"{where}: {err}")
+            loc |= {"source": seg["source"], "segment": seg["id"]}
+        out.append(data | loc | {"id": f"E{next_id + i}"})
+    _append(cf.dir / "record_log.jsonl", [{"at": _now(), "segment": batch.segment, "items": len(batch.evidence), "errors": len(errors)}])
+    if errors:
+        return [], errors
+    _append(cf.dir / "evidence.jsonl", out)
+    if seg:
+        _append(cf.dir / "ledger.jsonl", [{"at": _now(), "segment": seg["id"], "evidence": [r["id"] for r in out], "note": batch.note}])
+    return [r["id"] for r in out], []
+
+
+def memo(case_dir: Path, memo_path: Path) -> tuple[list[str], list[str]]:
+    cf = CaseFile(case_dir)
+    raw = json.loads(memo_path.read_text(encoding="utf-8"))
+    known_e, existing = {r["id"] for r in cf.records()}, cf.memos()
+    known_m, errors, out = {m["id"] for m in existing}, [], []
+    for i, entry in enumerate(raw if isinstance(raw, list) else [raw]):
+        try:
+            m = MemoIn.model_validate(entry)
+        except ValidationError as e:
+            errors += [f"memo[{i}].{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()]
+            continue
+        errors += [f"memo[{i}]: unknown evidence {r!r}" for r in m.evidence if r not in known_e]
+        errors += [f"memo[{i}]: unknown memo {r!r}" for r in m.resolves if r not in known_m]
+        out.append(m.model_dump() | {"id": f"M{len(existing) + len(out) + 1}", "at": _now()})
+    if errors:
+        return [], errors
+    _append(cf.dir / "memos.jsonl", out)
+    return [m["id"] for m in out], []
+
+
+# ---- reading the case file -------------------------------------------------
+
+def read(case_dir: Path, segment_id: str) -> str:
+    cf = CaseFile(case_dir)
+    seg = cf.segments[segment_id]
+    src = cf.sources[seg["source"]]
+    head = f"# {segment_id} — sources/{src['path']} ({'lines' if src['kind'] == 'text' else 'rows'} {seg['start']}-{seg['end']} of {src['units']})"
+    if src["kind"] == "text":
+        return "\n".join([head] + [f"{no:>5}| {text}" for no, text in cf.lines(seg["source"], seg["start"], seg["end"])])
+    rows = table_rows(cf.path(seg["source"]))[1]
+    body = [f"row {n:>4} | " + " | ".join(f"{k}={v}" for k, v in rows[n - 1].items()) for n in range(seg["start"], seg["end"] + 1)]
+    return "\n".join([head] + body)
+
+
+def _line(cf: CaseFile, r: dict) -> str:
+    who = f" {r['speaker']}:" if r.get("speaker") else ""
+    when = f" @{r['when'] or r['time']}" if r.get("when") or r.get("time") else ""
+    flag = " ⚑" if r.get("anomaly") else ""
+    return f"{r['id']} [{r['kind']}, {r['reliability']}{flag}] {cf.location(r)}{when} —{who} “{r['quote']}” → {r['shows']}"
+
+
+def recall(case_dir: Path, ids: list[str] | None = None, person: str | None = None, source: str | None = None,
+           text: str | None = None, memos: bool = False, context: int = 0) -> str:
+    """Look evidence up in the case file instead of re-reading sources. Sorted by time when known."""
+    cf = CaseFile(case_dir)
+    recs = cf.records()
+    if ids:
+        recs = [r for r in recs if r["id"] in ids]
+    if person:
+        recs = [r for r in recs if any(person in p for p in r["people"] + [r.get("speaker") or ""])]
+    if source:
+        recs = [r for r in recs if r.get("source") == source]
+    if text:
+        recs = [r for r in recs if text.lower() in json.dumps(r, ensure_ascii=False).lower()]
+    recs.sort(key=lambda r: (r.get("when") is None, r.get("when") or "", int(r["id"][1:])))
+    out = []
+    for r in recs:
+        out.append(_line(cf, r))
+        if context and r.get("lines"):
+            a, b = r["lines"]
+            out += [f"    {no:>5}| {t}" for no, t in cf.lines(r["source"], a - context, b + context)]
+    if memos:
+        done = {m_id for m in cf.memos() for m_id in m["resolves"]}
+        for m in cf.memos():
+            if (person or text) and not any(q and q.lower() in json.dumps(m, ensure_ascii=False).lower() for q in (person, text)):
+                continue
+            state = " (해결됨)" if m["id"] in done else ""
+            subject = f" {m['subject']}:" if m.get("subject") else ""
+            out.append(f"{m['id']} [{m['kind']}{state}]{subject} {m['text']} [{', '.join(m['evidence'])}]")
+    return "\n".join(out) if out else "(해당 없음)"
+
+
+def status(case_dir: Path) -> str:
+    """Where the investigation stands — the first thing a fresh session reads."""
+    cf = CaseFile(case_dir)
+    reviewed, recs, memos = cf.reviewed(), cf.records(), cf.memos()
+    out = ["## 자료"]
+    for s in cf.sources.values():
+        segs = [g["id"] for g in cf.segments.values() if g["source"] == s["id"]]
+        left = [g for g in segs if g not in reviewed]
+        unit = "줄" if s["kind"] == "text" else "행"
+        cols = f" 열: {', '.join(s['columns'])}" if s["kind"] == "table" else ""
+        out.append(f"- {s['id']} ({s['kind']}, {s['units']}{unit}, sources/{s['path']}){cols} — 구간 {len(segs) - len(left)}/{len(segs)} 검토"
+                   + (f", 남은 구간: {', '.join(left)}" if left else ""))
+    done = {m_id for m in memos for m_id in m["resolves"]}
+    open_items = [m for m in memos if m["kind"] in ("question", "todo") and m["id"] not in done]
+    out += ["", "## 사건 파일", f"- 증거 {len(recs)}건 (이상 사실 {sum(r['anomaly'] for r in recs)}건), 메모 {len(memos)}건"]
+    out += [f"- 열린 {m['kind']} {m['id']}: {m['text']}" for m in open_items]
+    out.append(f"- verdict.json: {'있음' if (case_dir / 'verdict.json').exists() else '없음'}")
+    return "\n".join(out)
+
+
+# ---- gate ------------------------------------------------------------------
+
+def validate(case_dir: Path, case: dict, report: Report) -> None:
+    """Gate for method 'casefile': sources unchanged, every record re-checked, reasoning chained to evidence."""
+    try:
+        cf = CaseFile(case_dir)
+    except FileNotFoundError:
+        report.errors.append("casefile/sources.json: missing — run `b221 ingest`")
+        return
+    current = {s["id"]: s["sha256"] for s in _scan(case_dir)["sources"]}
+    for sid, s in cf.sources.items():
+        if current.get(sid) != s["sha256"]:
+            report.errors.append(f"sources/{s['path']}: changed or removed since ingest")
+
+    evidence, anomalies = {}, set()
+    for raw in cf.records():
+        try:
+            r = Record.model_validate(raw)
+        except ValidationError as e:
+            report.errors.append(f"evidence {raw.get('id')}: {e.errors()[0]['msg']}")
+            continue
+        if r.id in evidence:
+            report.errors.append(f"evidence: duplicate ID {r.id!r}")
+        evidence[r.id] = r.kind
+        if r.anomaly:
+            anomalies.add(r.id)
+        if r.kind == "common_knowledge":
+            report.knowledge.append(r.id)
+            continue
+        report.quotes += 1
+        if r.source not in cf.sources:
+            err = f"unknown source {r.source!r}"
+        else:
+            start, end = (r.row, r.row) if r.row is not None else (r.lines or (0, 0))
+            err = _ground(cf, raw, r.source, start, end)[1]
+        if err:
+            report.ungrounded.append(r.id)
+            report.errors.append(f"evidence {r.id}: {err}")
+
+    reviewed = cf.reviewed()
+    for kind in ("text", "table"):
+        segs = [g["id"] for g in cf.segments.values() if cf.sources[g["source"]]["kind"] == kind]
+        report.coverage[kind] = f"{sum(g in reviewed for g in segs)}/{len(segs)}"
+        # Documents are read in full; tables are queried, so partial coverage is reported, not refused.
+        if kind == "text" and (left := [g for g in segs if g not in reviewed]):
+            report.errors.append(f"unreviewed text segments: {', '.join(left)}")
+    for m in cf.memos():
+        report.check_refs(f"memo {m['id']}", m["evidence"], set(evidence))
+
+    try:
+        v = FileVerdict.model_validate_json((case_dir / "verdict.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        report.errors.append("verdict.json: missing")
+        return
+    except ValidationError as e:
+        report.errors += [f"verdict.json: {'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()]
+        return
+    options = answer_space(v, case, report)
+    check_answer(v, case, options, report)
+
+    seen: dict[str, Step] = {}
+    for s in v.steps:
+        where = f"verdict.steps[{s.id}]"
+        if s.id in seen:
+            report.errors.append(f"{where}: duplicate ID")
+        report.check_refs(where, s.evidence, set(evidence))
+        for ref in s.steps:
+            if ref not in seen:
+                report.errors.append(f"{where}: builds on {ref!r}, which is not an earlier step")
+        if s.kind == "fact" and not s.evidence:
+            report.errors.append(f"{where}: a fact needs evidence")
+        if s.kind == "inference" and not (s.evidence or s.steps):
+            report.errors.append(f"{where}: an inference needs evidence or earlier steps")
+        seen[s.id] = s
+    chain, todo = set(), [v.steps[-1].id]
+    while todo:
+        sid = todo.pop()
+        if sid not in chain and sid in seen:
+            chain.add(sid)
+            todo += seen[sid].steps
+    for sid in seen:
+        if sid not in chain:
+            report.errors.append(f"verdict.steps[{sid}]: not part of the chain that leads to the conclusion (last step)")
+    used = {e for sid in chain for e in seen[sid].evidence}
+    report.assumptions = sum(seen[sid].kind == "assumption" for sid in chain)
+    report.check_refs("verdict.key_evidence", v.key_evidence, set(evidence))
+    for ref in v.key_evidence:
+        if ref in evidence and ref not in used:
+            report.errors.append(f"verdict.key_evidence: {ref} is not used by any step leading to the conclusion")
+    check_hypotheses(v, options, set(evidence), anomalies, report, require_challenge=False)
