@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .casefile import CaseFile, FileVerdict, table_rows, text_lines
+from .casefile import CaseFile, FileVerdict, read_jsonl, table_rows, text_lines
 from .dataset import Puzzle
 from .schema import Verdict
 
@@ -26,13 +26,6 @@ class CaseScore:
     human_solve_rate: float | None  # None if the dataset has no per-puzzle figure
     answer_text: str | None = None  # open cases: the name the detective gave, before matching it to an option
     truth_listed: bool | None = None  # open cases: was the true answer among the detective's own candidates
-
-
-def _log(case_dir: Path) -> list[dict]:
-    path = case_dir / "validation_log.jsonl"
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _words(text: str) -> set[str]:
@@ -56,7 +49,7 @@ def _mapped(name: str, options: dict[str, str], manual: dict[str, str]) -> str |
 
 
 def score_case(case_dir: Path, puzzle: Puzzle, manual: dict[str, str] | None = None) -> CaseScore:
-    log = _log(case_dir)
+    log = read_jsonl(case_dir / "validation_log.jsonl")
     first = log[0] if log else {"quotes": 0, "ungrounded": [], "dangling": []}
     last = log[-1] if log else {}
     try:
@@ -164,7 +157,8 @@ def key_recall(case_dir: Path, key: dict) -> dict:
             places = [no for no, text in text_lines(cf.path(src["id"])) if item["match"] in text]
             hits = [r for r in records if r["source"] == src["id"] and r.get("lines") and any(r["lines"][0] <= n <= r["lines"][1] for n in places)]
         else:
-            places = [no for no, row in enumerate(table_rows(cf.path(src["id"]))[1], start=1) if item["match"] in ",".join(row.values())]
+            places = [no for no, row in enumerate(table_rows(cf.path(src["id"]))[1], start=1)
+                      if item["match"] in ",".join(v for v in row.values() if isinstance(v, str))]
             hits = [r for r in records if r["source"] == src["id"] and r.get("row") in places]
         if len(places) != 1:
             raise ValueError(f"key item {item['match']!r} is found {len(places)} times in {item['source']}; it must be unique")

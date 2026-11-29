@@ -92,3 +92,42 @@ def test_conclusion_must_chain_back_to_evidence(case):
     assert any("S3" in e and "not an earlier step" in e for e in errors)
     assert any("S2" in e and "not part of the chain" in e for e in errors)
     assert any("E2 is not used by any step" in e for e in errors)
+
+
+def test_table_segments_read_from_their_offset_match_the_whole_table(tmp_path, monkeypatch):
+    """Segments are read by seeking into the file; quoted line breaks, blank lines and ragged rows must not shift the rows."""
+    monkeypatch.setattr(casefile, "SEG_ROWS", 2)
+    table = 'when,who,note\n1,김,"두 줄\n짜리 칸"\n\n2,박,"쉼표, 있음"\n3,이\n4,최,a,extra\n5,정,끝\n'
+    (tmp_path / "sources").mkdir()
+    (tmp_path / "sources" / "log.csv").write_text(table, encoding="utf-8")
+    manifest = casefile.ingest(tmp_path)
+    whole = casefile.table_rows(tmp_path / "sources" / "log.csv")[1]
+    assert [s["end"] for s in manifest["segments"]] == [2, 4, 5] and len(whole) == 5
+
+    def by_segment():
+        cf = casefile.CaseFile(tmp_path)
+        return [row for seg in cf.segments for row in cf.rows(seg)], [cf.row("log", n) for n in range(0, 7)]
+
+    rows, picked = by_segment()
+    assert rows == whole and picked == [None, *whole, None]
+    assert whole[0]["note"] == "두 줄\n짜리 칸" and whole[2]["note"] is None and whole[3][None] == ["extra"]
+    # A manifest written before segments carried offsets is read by counting rows from the top.
+    path = tmp_path / "casefile" / "sources.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    old["segments"] = [{k: v for k, v in s.items() if k != "offset"} for s in old["segments"]]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert by_segment() == (rows, picked)
+
+
+def test_sessions_recording_at_once_get_distinct_ids(case):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(i):
+        path = case / f"batch{i}.json"
+        path.write_text(json.dumps({"segment": "tom#1", "evidence": [item(quote="I left at nine.")] * 3}), encoding="utf-8")
+        return casefile.record(case, path)[0]
+
+    with ThreadPoolExecutor(8) as pool:
+        ids = [i for batch in pool.map(one, range(40)) for i in batch]
+    stored = [r["id"] for r in casefile.CaseFile(case).records()]
+    assert len(ids) == 120 and sorted(ids, key=lambda i: int(i[1:])) == stored == [f"E{n}" for n in range(1, 121)]

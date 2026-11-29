@@ -18,9 +18,17 @@ session can pick the work up from ``b221 status``.
 import csv
 import hashlib
 import json
+from bisect import bisect_right
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locks, so two sessions must not write one case file at the same time
+    fcntl = None
 
 from pydantic import Field, ValidationError
 
@@ -112,7 +120,7 @@ def _dir(case_dir: Path) -> Path:
     return case_dir / "casefile"
 
 
-def _jsonl(path: Path) -> list[dict]:
+def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -128,14 +136,66 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+@contextmanager
+def _locked(cf_dir: Path) -> Iterator[None]:
+    """Hold the case file for one write, so that sessions sharing it never hand out the same ID twice."""
+    with (cf_dir / ".lock").open("w") as f:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def text_lines(path: Path) -> list[tuple[int, str]]:
     return list(enumerate(path.read_text(encoding="utf-8").splitlines(), start=1))
 
 
+def _open_table(path: Path):
+    return path.open(newline="", encoding="utf-8")
+
+
+def _cells(f) -> Iterator[list[str]]:
+    """The non-blank rows of an open CSV file, from where it stands.
+
+    Lines are pulled with readline, one row at a time, so `f.tell()` between two rows is where the next one
+    starts and a later reader can seek straight to it.
+    """
+    return (cells for cells in csv.reader(iter(f.readline, "")) if cells)
+
+
+def _row(columns: list[str], cells: list[str]) -> dict:
+    """A row as csv.DictReader builds it: short rows are padded with None, surplus cells go under the key None."""
+    row = dict(zip(columns, cells))
+    if len(cells) > len(columns):
+        row[None] = cells[len(columns):]
+    return row | dict.fromkeys(columns[len(cells):])
+
+
 def table_rows(path: Path) -> tuple[list[str], list[dict]]:
-    with path.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        return list(reader.fieldnames or []), list(reader)
+    """A whole table in memory. Fine for scoring; the case file itself reads tables one segment at a time."""
+    with _open_table(path) as f:
+        rows = _cells(f)
+        columns = next(rows, [])
+        return columns, [_row(columns, cells) for cells in rows]
+
+
+def _index_table(path: Path) -> tuple[list[str], int, list[int]]:
+    """Columns, row count, and the file position at which every SEG_ROWS-th row starts."""
+    with _open_table(path) as f:
+        rows = _cells(f)
+        columns = next(rows, [])
+        offsets, n = [], 0
+        while True:
+            mark = f.tell() if n % SEG_ROWS == 0 else None
+            if next(rows, None) is None:
+                return columns, n, offsets
+            if mark is not None:
+                offsets.append(mark)
+            n += 1
 
 
 def _scan(case_dir: Path) -> dict:
@@ -145,8 +205,8 @@ def _scan(case_dir: Path) -> dict:
     for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.name.startswith(".")):
         rel = path.relative_to(root)
         sid = "-".join(rel.with_suffix("").parts)
-        entry = {"id": sid, "path": str(rel), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-        bounds = []
+        entry = {"id": sid, "path": str(rel), "sha256": _sha256(path)}
+        bounds, offsets = [], []
         if path.suffix in TEXT_SUFFIXES:
             lines = text_lines(path)
             entry |= {"kind": "text", "units": len(lines)}
@@ -159,13 +219,15 @@ def _scan(case_dir: Path) -> dict:
             if start <= len(lines):
                 bounds.append((start, len(lines)))
         elif path.suffix == ".csv":
-            columns, rows = table_rows(path)
-            entry |= {"kind": "table", "units": len(rows), "columns": columns}
-            bounds = [(a, min(a + SEG_ROWS - 1, len(rows))) for a in range(1, len(rows) + 1, SEG_ROWS)]
+            columns, count, offsets = _index_table(path)
+            entry |= {"kind": "table", "units": count, "columns": columns}
+            bounds = [(a, min(a + SEG_ROWS - 1, count)) for a in range(1, count + 1, SEG_ROWS)]
         else:
             raise ValueError(f"sources/{rel}: unsupported format {path.suffix!r} (text: .txt .md, table: .csv)")
         sources.append(entry)
-        segments += [{"id": f"{sid}#{i}", "source": sid, "start": a, "end": b} for i, (a, b) in enumerate(bounds, start=1)]
+        for i, (a, b) in enumerate(bounds, start=1):
+            # A table segment remembers where it starts in the file, so reading it does not parse the rows before it.
+            segments.append({"id": f"{sid}#{i}", "source": sid, "start": a, "end": b} | ({"offset": offsets[i - 1]} if offsets else {}))
     if len({s["id"] for s in sources}) != len(sources):
         raise ValueError("two source files map to the same ID; rename one")
     return {"sources": sources, "segments": segments}
@@ -175,7 +237,7 @@ def ingest(case_dir: Path) -> dict:
     """Build the manifest. Sources may not change once evidence has been recorded against them."""
     manifest = _scan(case_dir)
     path = _dir(case_dir) / "sources.json"
-    if path.exists() and _jsonl(_dir(case_dir) / "evidence.jsonl"):
+    if path.exists() and read_jsonl(_dir(case_dir) / "evidence.jsonl"):
         old = {s["id"]: s["sha256"] for s in json.loads(path.read_text(encoding="utf-8"))["sources"]}
         if old != {s["id"]: s["sha256"] for s in manifest["sources"]}:
             raise ValueError("sources changed after evidence was recorded; start a new case folder instead")
@@ -185,27 +247,66 @@ def ingest(case_dir: Path) -> dict:
 
 
 class CaseFile:
+    """A case file on disk. Sources never change after ingest, so what is read from them is kept for the object's life."""
+
     def __init__(self, case_dir: Path):
         self.case_dir = case_dir
         self.dir = _dir(case_dir)
         manifest = json.loads((self.dir / "sources.json").read_text(encoding="utf-8"))
         self.sources = {s["id"]: s for s in manifest["sources"]}
         self.segments = {s["id"]: s for s in manifest["segments"]}
+        self.by_source: dict[str, list[dict]] = {sid: [] for sid in self.sources}  # each source's segments, in order
+        for seg in manifest["segments"]:
+            self.by_source[seg["source"]].append(seg)
+        self._text: dict[str, list[tuple[int, str]]] = {}
+        self._rows: dict[str, list[dict]] = {}
 
     def path(self, source_id: str) -> Path:
         return self.case_dir / "sources" / self.sources[source_id]["path"]
 
+    def segment(self, segment_id: str) -> dict:
+        try:
+            return self.segments[segment_id]
+        except KeyError:
+            raise ValueError(f"unknown segment {segment_id!r} — see `b221 status`") from None
+
     def records(self) -> list[dict]:
-        return _jsonl(self.dir / "evidence.jsonl")
+        return read_jsonl(self.dir / "evidence.jsonl")
 
     def memos(self) -> list[dict]:
-        return _jsonl(self.dir / "memos.jsonl")
+        return read_jsonl(self.dir / "memos.jsonl")
 
     def reviewed(self) -> set[str]:
-        return {e["segment"] for e in _jsonl(self.dir / "ledger.jsonl")}
+        return {e["segment"] for e in read_jsonl(self.dir / "ledger.jsonl")}
 
     def lines(self, source_id: str, start: int, end: int) -> list[tuple[int, str]]:
-        return [(no, t) for no, t in text_lines(self.path(source_id)) if start <= no <= end]
+        if source_id not in self._text:
+            self._text[source_id] = text_lines(self.path(source_id))
+        return self._text[source_id][max(start, 1) - 1:max(end, 0)]
+
+    def rows(self, segment_id: str) -> list[dict]:
+        """The rows of one table segment, read from where the segment starts in the file."""
+        if segment_id not in self._rows:
+            seg = self.segments[segment_id]
+            with _open_table(self.path(seg["source"])) as f:
+                if "offset" in seg:
+                    f.seek(seg["offset"])
+                    skip = 0
+                else:  # manifests written before segments carried offsets: count rows from the top
+                    skip = seg["start"]  # the header and the rows before this segment
+                want = seg["end"] - seg["start"] + 1
+                columns = self.sources[seg["source"]]["columns"]
+                self._rows[segment_id] = [_row(columns, cells) for cells in islice(_cells(f), skip, skip + want)]
+        return self._rows[segment_id]
+
+    def row(self, source_id: str, n: int) -> dict | None:
+        """Row n of a table (1-based, as `b221 read` shows it), or None if the table has no such row."""
+        segs = self.by_source[source_id]
+        i = bisect_right(segs, n, key=lambda g: g["start"]) - 1
+        if i < 0 or n > segs[i]["end"]:
+            return None
+        rows = self.rows(segs[i]["id"])
+        return rows[n - segs[i]["start"]] if n - segs[i]["start"] < len(rows) else None
 
     def location(self, rec: dict) -> str:
         if rec.get("source") is None:
@@ -255,7 +356,9 @@ def _ground(cf: CaseFile, item: dict, source_id: str, start: int, end: int) -> t
         return {}, "table evidence needs row and fields"
     if not start <= row <= end:
         return {}, f"row {row} is outside {source_id} rows {start}-{end}"
-    actual = table_rows(cf.path(source_id))[1][row - 1]
+    actual = cf.row(source_id, row)
+    if actual is None:
+        return {}, f"{source_id} has no row {row}"
     wrong = [f"{k}={v!r} (source has {actual.get(k)!r})" for k, v in cells.items() if (actual.get(k) or "").strip() != v.strip()]
     if wrong:
         return {}, f"{source_id} row {row} does not match: {'; '.join(wrong)}"
@@ -277,7 +380,6 @@ def record(case_dir: Path, batch_path: Path) -> tuple[list[str], list[str]]:
         errors.append(f"unknown segment {batch.segment!r} — see `b221 status`")
     if not batch.evidence and not batch.note:
         errors.append("a batch without evidence needs a note saying what the segment contained")
-    next_id = len(cf.records()) + 1
     for i, item in enumerate(batch.evidence):
         data = item.model_dump()
         where = f"evidence[{i}]"
@@ -295,33 +397,40 @@ def record(case_dir: Path, batch_path: Path) -> tuple[list[str], list[str]]:
             if err:
                 errors.append(f"{where}: {err}")
             loc |= {"source": seg["source"], "segment": seg["id"]}
-        out.append(data | loc | {"id": f"E{next_id + i}"})
-    _append(cf.dir / "record_log.jsonl", [{"at": _now(), "segment": batch.segment, "items": len(batch.evidence), "errors": len(errors)}])
-    if errors:
-        return [], errors
-    _append(cf.dir / "evidence.jsonl", out)
-    if seg:
-        _append(cf.dir / "ledger.jsonl", [{"at": _now(), "segment": seg["id"], "evidence": [r["id"] for r in out], "note": batch.note}])
+        out.append(data | loc)
+    with _locked(cf.dir):
+        _append(cf.dir / "record_log.jsonl", [{"at": _now(), "segment": batch.segment, "items": len(batch.evidence), "errors": len(errors)}])
+        if errors:
+            return [], errors
+        first = len(cf.records()) + 1
+        out = [r | {"id": f"E{first + i}"} for i, r in enumerate(out)]
+        _append(cf.dir / "evidence.jsonl", out)
+        if seg:
+            _append(cf.dir / "ledger.jsonl", [{"at": _now(), "segment": seg["id"], "evidence": [r["id"] for r in out], "note": batch.note}])
     return [r["id"] for r in out], []
 
 
 def memo(case_dir: Path, memo_path: Path) -> tuple[list[str], list[str]]:
     cf = CaseFile(case_dir)
-    raw = json.loads(memo_path.read_text(encoding="utf-8"))
-    known_e, existing = {r["id"] for r in cf.records()}, cf.memos()
-    known_m, errors, out = {m["id"] for m in existing}, [], []
-    for i, entry in enumerate(raw if isinstance(raw, list) else [raw]):
-        try:
-            m = MemoIn.model_validate(entry)
-        except ValidationError as e:
-            errors += [f"memo[{i}].{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()]
-            continue
-        errors += [f"memo[{i}]: unknown evidence {r!r}" for r in m.evidence if r not in known_e]
-        errors += [f"memo[{i}]: unknown memo {r!r}" for r in m.resolves if r not in known_m]
-        out.append(m.model_dump() | {"id": f"M{len(existing) + len(out) + 1}", "at": _now()})
-    if errors:
-        return [], errors
-    _append(cf.dir / "memos.jsonl", out)
+    try:
+        raw = json.loads(memo_path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        return [], [f"not valid JSON: {e}"]
+    with _locked(cf.dir):
+        known_e, existing = {r["id"] for r in cf.records()}, cf.memos()
+        known_m, errors, out = {m["id"] for m in existing}, [], []
+        for i, entry in enumerate(raw if isinstance(raw, list) else [raw]):
+            try:
+                m = MemoIn.model_validate(entry)
+            except ValidationError as e:
+                errors += [f"memo[{i}].{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()]
+                continue
+            errors += [f"memo[{i}]: unknown evidence {r!r}" for r in m.evidence if r not in known_e]
+            errors += [f"memo[{i}]: unknown memo {r!r}" for r in m.resolves if r not in known_m]
+            out.append(m.model_dump() | {"id": f"M{len(existing) + len(out) + 1}", "at": _now()})
+        if errors:
+            return [], errors
+        _append(cf.dir / "memos.jsonl", out)
     return [m["id"] for m in out], []
 
 
@@ -329,13 +438,12 @@ def memo(case_dir: Path, memo_path: Path) -> tuple[list[str], list[str]]:
 
 def read(case_dir: Path, segment_id: str) -> str:
     cf = CaseFile(case_dir)
-    seg = cf.segments[segment_id]
+    seg = cf.segment(segment_id)
     src = cf.sources[seg["source"]]
     head = f"# {segment_id} — sources/{src['path']} ({'lines' if src['kind'] == 'text' else 'rows'} {seg['start']}-{seg['end']} of {src['units']})"
     if src["kind"] == "text":
         return "\n".join([head] + [f"{no:>5}| {text}" for no, text in cf.lines(seg["source"], seg["start"], seg["end"])])
-    rows = table_rows(cf.path(seg["source"]))[1]
-    body = [f"row {n:>4} | " + " | ".join(f"{k}={v}" for k, v in rows[n - 1].items()) for n in range(seg["start"], seg["end"] + 1)]
+    body = [f"row {n:>4} | " + " | ".join(f"{k}={v}" for k, v in row.items()) for n, row in enumerate(cf.rows(segment_id), start=seg["start"])]
     return "\n".join([head] + body)
 
 
@@ -383,7 +491,7 @@ def status(case_dir: Path) -> str:
     reviewed, recs, memos = cf.reviewed(), cf.records(), cf.memos()
     out = ["## 자료"]
     for s in cf.sources.values():
-        segs = [g["id"] for g in cf.segments.values() if g["source"] == s["id"]]
+        segs = [g["id"] for g in cf.by_source[s["id"]]]
         left = [g for g in segs if g not in reviewed]
         unit = "줄" if s["kind"] == "text" else "행"
         cols = f" 열: {', '.join(s['columns'])}" if s["kind"] == "table" else ""
@@ -406,9 +514,8 @@ def validate(case_dir: Path, case: dict, report: Report) -> None:
     except FileNotFoundError:
         report.errors.append("casefile/sources.json: missing — run `b221 ingest`")
         return
-    current = {s["id"]: s["sha256"] for s in _scan(case_dir)["sources"]}
     for sid, s in cf.sources.items():
-        if current.get(sid) != s["sha256"]:
+        if not cf.path(sid).is_file() or _sha256(cf.path(sid)) != s["sha256"]:
             report.errors.append(f"sources/{s['path']}: changed or removed since ingest")
 
     evidence, anomalies = {}, set()

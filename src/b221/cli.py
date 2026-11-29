@@ -17,11 +17,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import ROOT, casefile, checks, dataset, report, runner, score
+from . import ROOT, RUNS, SKILL, casefile, checks, dataset, report, runner, score
 from .schema import CaseModel, Verdict
 
-RUNS = ROOT / "runs"
-SKILL = ROOT / ".agents" / "skills" / "221b-investigate" / "SKILL.md"
 # "full" (structured plus a self-refutation step) was dropped on 2026-11-26: across three experiments its
 # challenges never changed an answer. Old full runs still validate and score; new ones cannot be prepared.
 METHODS = ["baseline", "structured", "casefile"]
@@ -326,7 +324,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_schema)
 
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except (ValueError, FileNotFoundError) as e:  # bad input (unknown segment, missing dataset or case file), not a bug
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

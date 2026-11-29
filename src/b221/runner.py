@@ -21,10 +21,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import ROOT, checks, report
+from . import ROOT, RUNS, SKILL, checks, report
 from .schema import CaseModel, Verdict
 
-RUNS = ROOT / "runs"
 LOGS = "_logs"  # per-run directory for transcripts; never readable by detectives
 AGENT = "221b-detective"
 # Bash commands the detective needs: the gate, the report, schemas, and calculations (SKILL.md).
@@ -34,9 +33,6 @@ BASH_ALLOW = ["uv run b221 validate *", "uv run b221 report *", "uv run b221 sch
 # Host variables that would make the child act as part of this session (bare mode, messaging socket, …).
 _HOST_ENV = re.compile(r"^(CLAUDE|AI_AGENT$|BAGGAGE$|CODEX_COMPANION)")
 _RUN_PATH = re.compile(r"runs/([\w.-]+)(?:/([\w.-]+))?")
-
-
-SKILL = ROOT / ".agents" / "skills" / "221b-investigate" / "SKILL.md"
 INLINE = ("baseline", "structured", "full")  # methods whose whole input fits in the first message ("full" only in old runs)
 
 
@@ -182,7 +178,17 @@ def _attempt(case_dir: Path, n: int, model: str | None, effort: str | None, time
 
 
 def solve_case(case_dir: Path, model: str | None, effort: str | None, timeout: int) -> CaseRun:
+    """Solve one case. A crash is recorded as a failed attempt: one bad case must not lose the record of a whole run."""
     cr = CaseRun(id=case_dir.name)
+    try:
+        _solve_case(cr, case_dir, model, effort, timeout)
+    except Exception as e:
+        cr.gate_ok = False
+        cr.attempts.append(Attempt(returncode=-2, seconds=0.0, result=f"runner error: {e!r}", is_error=True))
+    return cr
+
+
+def _solve_case(cr: CaseRun, case_dir: Path, model: str | None, effort: str | None, timeout: int) -> None:
     method = json.loads((case_dir / "case.json").read_text(encoding="utf-8"))["method"]
     if method not in INLINE:  # casefile: the detective works its case file over many steps and gates itself
         for n in (1, 2):  # one retry, as in the 221b-eval skill
@@ -190,7 +196,7 @@ def solve_case(case_dir: Path, model: str | None, effort: str | None, timeout: i
             cr.gate_ok = (case_dir / "verdict.json").exists() and checks.validate(case_dir, log=False).ok
             if cr.gate_ok:
                 break
-        return cr
+        return
     errors: list[str] = []
     log = case_dir / "validation_log.jsonl"
     for n in (1, 2, 3):  # the gate allows three tries; each fix is a fresh session given the gate's errors
@@ -203,7 +209,6 @@ def solve_case(case_dir: Path, model: str | None, effort: str | None, timeout: i
         if cr.gate_ok:
             report.write(case_dir)
             break
-    return cr
 
 
 def solve(run_dir: Path, jobs: int = 3, model: str | None = None, effort: str | None = None,

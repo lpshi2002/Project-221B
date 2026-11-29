@@ -132,7 +132,7 @@ def _render_casefile(case_dir: Path, case: dict) -> str:
     reviewed = cf.reviewed()
     out += ["", "## 검토 범위", ""]
     for s in cf.sources.values():
-        segs = [g["id"] for g in cf.segments.values() if g["source"] == s["id"]]
+        segs = [g["id"] for g in cf.by_source[s["id"]]]
         out.append(f"- sources/{s['path']}: 구간 {sum(g in reviewed for g in segs)}/{len(segs)} 검토, "
                    f"증거 {sum(r.get('source') == s['id'] for r in recs.values())}건")
     out += ["", "<details><summary>증거 목록</summary>", ""]
