@@ -32,6 +32,7 @@ uv run b221 score runs/<run-a> runs/<run-b> --out results/<파일>.md
 uv run b221 new <이름> --text story.txt --suspects "A; B; C"   # 직접 만든 사건
 uv run b221 new <이름> --sources <폴더> --suspects "A; B; C"   # 문서(.txt .md)와 표(.csv) 여러 개 → casefile 사건
 uv run b221 status|read|record|memo|recall <사건 폴더> ...     # casefile: 사건 파일 읽고 쓰기 (references/casefile.md)
+uv run b221 derive <사건 폴더> work/<계산>.py --what "..."      # casefile: 표를 계산한 결과를 보관. 게이트가 다시 실행해 확인한다
 uv run b221 solve runs/adhoc --ids <이름>                    # 직접 만든 사건을 탐정 세션으로 실행
 uv run b221 key fixtures/<이름>/key.json runs/adhoc/<이름>   # casefile: 정답 파일의 결정적 증거를 몇 개 기록하고 결론에 썼는지
 ```

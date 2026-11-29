@@ -29,7 +29,8 @@ AGENT = "221b-detective"
 # Bash commands the detective needs: the gate, the report, schemas, and calculations (SKILL.md).
 BASH_ALLOW = ["uv run b221 validate *", "uv run b221 report *", "uv run b221 schema *", "uv run python -c *",
               # casefile method: the detective works its case file through these
-              "uv run b221 status *", "uv run b221 read *", "uv run b221 record *", "uv run b221 memo *", "uv run b221 recall *"]
+              "uv run b221 status *", "uv run b221 read *", "uv run b221 record *", "uv run b221 memo *", "uv run b221 recall *",
+              "uv run b221 derive *"]
 # Host variables that would make the child act as part of this session (bare mode, messaging socket, …).
 _HOST_ENV = re.compile(r"^(CLAUDE|AI_AGENT$|BAGGAGE$|CODEX_COMPANION)")
 _RUN_PATH = re.compile(r"runs/([\w.-]+)(?:/([\w.-]+))?")

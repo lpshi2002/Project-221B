@@ -101,16 +101,18 @@ def cmd_prepare(args) -> int:
 
 
 def cmd_new(args) -> int:
-    suspects = [s.strip() for s in args.suspects.split(";") if s.strip()]
-    if not 2 <= len(suspects) <= 26:
-        print("need 2-26 suspects separated by ';'", file=sys.stderr)
+    suspects = [s.strip() for s in (args.suspects or "").split(";") if s.strip()]
+    if bool(suspects) == args.open or (suspects and not 2 <= len(suspects) <= 26):
+        print("give --suspects 'A; B; …' (2-26 names), or --open to let the detective name its own candidates", file=sys.stderr)
         return 2
     if bool(args.text) == bool(args.sources):
         print("give exactly one of --text (one story file) or --sources (a directory of documents and tables)", file=sys.stderr)
         return 2
     case_dir = RUNS / "adhoc" / args.name
     case = {"id": args.name, "title": args.title or args.name, "method": "casefile" if args.sources else args.method,
-            "options": dict(zip(string.ascii_lowercase, suspects)), "question": args.question}
+            "question": args.question}
+    if suspects:
+        case["options"] = dict(zip(string.ascii_lowercase, suspects))
     if args.text:
         case["text"] = Path(args.text).read_text(encoding="utf-8").strip()
     _write_case(case_dir, case, Path(args.sources) if args.sources else None)
@@ -161,6 +163,16 @@ def cmd_record(args) -> int:
 def cmd_memo(args) -> int:
     path = _in_case(args.case_dir, args.memo)
     return _result(*casefile.memo(Path(args.case_dir), path)) if path else 2
+
+
+def cmd_derive(args) -> int:
+    path = _in_case(args.case_dir, args.script)
+    if not path:
+        return 2
+    did, text = casefile.derive(Path(args.case_dir), path, args.what)
+    print(f"computed {did} — cite it by recording evidence of kind 'derived' with segment {did!r}\n{text}" if did
+          else f"REJECTED — nothing was kept: {text}")
+    return 0 if did else 1
 
 
 def cmd_recall(args) -> int:
@@ -257,7 +269,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("name")
     p.add_argument("--text", help="file with the case text")
     p.add_argument("--sources", help="directory of documents (.txt .md) and tables (.csv); makes a casefile case")
-    p.add_argument("--suspects", required=True, help="'A; B; C' — become options a, b, c")
+    p.add_argument("--suspects", help="'A; B; C' — become options a, b, c")
+    p.add_argument("--open", action="store_true", help="give no options: the detective lists its own candidates")
     p.add_argument("--title")
     p.add_argument("--question", default="Who is responsible?")
     p.add_argument("--method", choices=METHODS, default="structured")
@@ -284,6 +297,12 @@ def main(argv: list[str] | None = None) -> int:
         if extra:
             p.add_argument(extra)
         p.set_defaults(fn=fn)
+
+    p = sub.add_parser("derive", help="casefile: run a calculation over the sources and keep its output as a computed result")
+    p.add_argument("case_dir")
+    p.add_argument("script", help="a Python script that reads sources/ (paths relative to the case directory) and prints the result")
+    p.add_argument("--what", required=True, help="one line: what this computes and why")
+    p.set_defaults(fn=cmd_derive)
 
     p = sub.add_parser("recall", help="casefile: look up recorded evidence, sorted by time")
     p.add_argument("case_dir")

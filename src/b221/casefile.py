@@ -10,6 +10,8 @@ segments that are reviewed one at a time. What the detective learns goes into
   and given a location (file + lines, or table + row)
 - ``ledger.jsonl``  which segments have been reviewed
 - ``memos.jsonl``   working notes: people, contradictions, hypotheses, open questions
+- ``derived/``      results the detective computed from the sources: each script is kept
+  with what it printed, and the gate runs it again to see that it prints the same
 
 Reasoning then runs on the case file instead of the raw sources, and a fresh
 session can pick the work up from ``b221 status``.
@@ -18,7 +20,13 @@ session can pick the work up from ``b221 status``.
 import csv
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import sys
+import time
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import islice
@@ -38,16 +46,19 @@ from .schema import Challenge, Hypothesis, Reliability, _Strict
 SEG_WORDS = 700  # a text segment closes once it holds this many words
 SEG_ROWS = 200
 TEXT_SUFFIXES = {".txt", ".md"}
+DERIVE_SECONDS = 120  # a script that needs longer is doing too much in one go
+DERIVE_LINES = 400  # a result is a summary to quote from, not a copy of the table
 
 
 class Item(_Strict):
     """One piece of evidence as the detective submits it; code adds the ID and the location."""
 
-    kind: Literal["claim", "record", "observation", "common_knowledge"] = Field(
+    kind: Literal["claim", "record", "observation", "derived", "common_knowledge"] = Field(
         description="claim: something a person asserts (may be false). record: a system-logged row (call, badge, payment). "
-        "observation: what an investigator or report found. common_knowledge: a general fact not in the sources")
-    quote: str | None = Field(None, description="Text sources: verbatim excerpt from the segment ('...' joins fragments). "
-                              "common_knowledge: the general fact. Leave empty for table rows")
+        "observation: what an investigator or report found. derived: a result your script computed (segment is a "
+        "D-number from `b221 derive`). common_knowledge: a general fact not in the sources")
+    quote: str | None = Field(None, description="Text sources and derived results: verbatim excerpt from the segment "
+                              "('...' joins fragments). common_knowledge: the general fact. Leave empty for table rows")
     row: int | None = Field(None, description="Table sources: the row number shown by `b221 read`")
     fields: dict[str, str] = Field(default_factory=dict, description="Table sources: the cells you rely on, column -> value as shown")
     speaker: str | None = Field(None, description="Who asserts it — required for claims")
@@ -255,14 +266,24 @@ class CaseFile:
         manifest = json.loads((self.dir / "sources.json").read_text(encoding="utf-8"))
         self.sources = {s["id"]: s for s in manifest["sources"]}
         self.segments = {s["id"]: s for s in manifest["segments"]}
+        # A computed result is read, quoted and located like a one-segment document that lives in the case file.
+        self.derived = {d["id"]: d for d in read_jsonl(self.dir / "derived.jsonl")}
+        for d in self.derived.values():
+            self.sources[d["id"]] = {"id": d["id"], "path": f"derived/{d['id']}.txt", "kind": "derived", "units": d["lines"], "sha256": d["output_sha256"]}
+            self.segments[d["id"]] = {"id": d["id"], "source": d["id"], "start": 1, "end": d["lines"]}
         self.by_source: dict[str, list[dict]] = {sid: [] for sid in self.sources}  # each source's segments, in order
-        for seg in manifest["segments"]:
+        for seg in self.segments.values():
             self.by_source[seg["source"]].append(seg)
         self._text: dict[str, list[tuple[int, str]]] = {}
         self._rows: dict[str, list[dict]] = {}
 
+    def rel(self, source_id: str) -> str:
+        """Where a source is, relative to the case directory."""
+        src = self.sources[source_id]
+        return f"{'casefile' if src['kind'] == 'derived' else 'sources'}/{src['path']}"
+
     def path(self, source_id: str) -> Path:
-        return self.case_dir / "sources" / self.sources[source_id]["path"]
+        return self.case_dir / self.rel(source_id)
 
     def segment(self, segment_id: str) -> dict:
         try:
@@ -311,7 +332,7 @@ class CaseFile:
     def location(self, rec: dict) -> str:
         if rec.get("source") is None:
             return "상식"
-        path = f"sources/{self.sources[rec['source']]['path']}"
+        path = self.rel(rec["source"])
         if rec.get("row") is not None:
             return f"{path} 행 {rec['row']}"
         a, b = rec["lines"]
@@ -344,7 +365,7 @@ def locate(quote: str, lines: list[tuple[int, str]]) -> tuple[int, int] | None:
 def _ground(cf: CaseFile, item: dict, source_id: str, start: int, end: int) -> tuple[dict, str | None]:
     """Check one item against its source span. Returns (location fields, error)."""
     src = cf.sources[source_id]
-    if src["kind"] == "text":
+    if src["kind"] != "table":
         if not item.get("quote"):
             return {}, "text evidence needs a quote"
         span = locate(item["quote"], cf.lines(source_id, start, end))
@@ -393,6 +414,8 @@ def record(case_dir: Path, batch_path: Path) -> tuple[list[str], list[str]]:
             errors.append(f"{where}: only common_knowledge may be recorded without a segment")
             continue
         else:
+            if (item.kind == "derived") != (seg["id"] in cf.derived):
+                errors.append(f"{where}: kind 'derived' is for evidence quoted from a `b221 derive` result (segment D1, D2, …), and only for that")
             loc, err = _ground(cf, data, seg["source"], seg["start"], seg["end"])
             if err:
                 errors.append(f"{where}: {err}")
@@ -434,14 +457,71 @@ def memo(case_dir: Path, memo_path: Path) -> tuple[list[str], list[str]]:
     return [m["id"] for m in out], []
 
 
+def _run(script: Path, case_dir: Path) -> tuple[str | None, str]:
+    """Run a script inside the case directory. Returns (what it printed, "") or (None, why the run does not count)."""
+    try:
+        # -s -P: no user site-packages and no script directory on the import path; a fixed hash seed keeps set order stable.
+        p = subprocess.run([sys.executable, "-s", "-P", str(script.resolve())], cwd=case_dir, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=DERIVE_SECONDS, stdin=subprocess.DEVNULL,
+                           env=os.environ | {"PYTHONHASHSEED": "0", "PYTHONIOENCODING": "utf-8"})
+    except subprocess.TimeoutExpired:
+        return None, f"the script ran longer than {DERIVE_SECONDS}s — compute less in one script"
+    if p.returncode != 0:
+        return None, f"the script failed (exit {p.returncode}):\n{p.stderr.strip()[-2000:]}"
+    return p.stdout, ""
+
+
+def derive(case_dir: Path, script: Path, what: str) -> tuple[str | None, str]:
+    """Run a calculation over the sources and keep it as a computed result. Returns (ID, numbered output) or (None, error).
+
+    The script and what it printed are stored side by side, so anyone — the gate first — can run it again and
+    see the same thing. Evidence is then quoted from the output, verbatim, like evidence from a document.
+    """
+    cf = CaseFile(case_dir)
+    started = time.monotonic()
+    output, error = _run(script, case_dir)
+    if output is None:
+        return None, error
+    lines = output.splitlines()
+    if not lines:
+        return None, "the script printed nothing — print the result you want to cite"
+    if len(lines) > DERIVE_LINES:
+        return None, f"the script printed {len(lines)} lines; a result may have at most {DERIVE_LINES} — aggregate, filter or take the top rows"
+    with _locked(cf.dir):
+        did = f"D{len(read_jsonl(cf.dir / 'derived.jsonl')) + 1}"
+        (cf.dir / "derived").mkdir(exist_ok=True)
+        shutil.copyfile(script, cf.dir / "derived" / f"{did}.py")
+        (cf.dir / "derived" / f"{did}.txt").write_text(output, encoding="utf-8")
+        _append(cf.dir / "derived.jsonl", [{
+            "id": did, "what": what, "script": script.name, "script_sha256": _sha256(script),
+            "output_sha256": _sha256(cf.dir / "derived" / f"{did}.txt"), "lines": len(lines),
+            "seconds": round(time.monotonic() - started, 2), "at": _now()}])
+    return did, read(case_dir, did)
+
+
+def _rederive(cf: CaseFile, did: str) -> str | None:
+    """Run a stored calculation again; an error message unless it prints exactly what was recorded."""
+    d, script = cf.derived[did], cf.dir / "derived" / f"{did}.py"
+    if not script.is_file() or _sha256(script) != d["script_sha256"]:
+        return "its stored script was changed or removed"
+    output, error = _run(script, cf.case_dir)
+    if output is None:
+        return f"cannot be reproduced: {error}"
+    if hashlib.sha256(output.encode("utf-8")).hexdigest() != d["output_sha256"]:
+        return "prints something else when run again — make the script deterministic (sort what it prints, no clock, no randomness)"
+    return None
+
+
 # ---- reading the case file -------------------------------------------------
 
 def read(case_dir: Path, segment_id: str) -> str:
     cf = CaseFile(case_dir)
     seg = cf.segment(segment_id)
     src = cf.sources[seg["source"]]
-    head = f"# {segment_id} — sources/{src['path']} ({'lines' if src['kind'] == 'text' else 'rows'} {seg['start']}-{seg['end']} of {src['units']})"
-    if src["kind"] == "text":
+    head = f"# {segment_id} — {cf.rel(src['id'])} ({'rows' if src['kind'] == 'table' else 'lines'} {seg['start']}-{seg['end']} of {src['units']})"
+    if src["kind"] == "derived":
+        head += f"\n# computed: {cf.derived[segment_id]['what']}"
+    if src["kind"] != "table":
         return "\n".join([head] + [f"{no:>5}| {text}" for no, text in cf.lines(seg["source"], seg["start"], seg["end"])])
     body = [f"row {n:>4} | " + " | ".join(f"{k}={v}" for k, v in row.items()) for n, row in enumerate(cf.rows(segment_id), start=seg["start"])]
     return "\n".join([head] + body)
@@ -491,6 +571,8 @@ def status(case_dir: Path) -> str:
     reviewed, recs, memos = cf.reviewed(), cf.records(), cf.memos()
     out = ["## 자료"]
     for s in cf.sources.values():
+        if s["kind"] == "derived":
+            continue
         segs = [g["id"] for g in cf.by_source[s["id"]]]
         left = [g for g in segs if g not in reviewed]
         unit = "줄" if s["kind"] == "text" else "행"
@@ -501,6 +583,8 @@ def status(case_dir: Path) -> str:
     open_items = [m for m in memos if m["kind"] in ("question", "todo") and m["id"] not in done]
     out += ["", "## 사건 파일", f"- 증거 {len(recs)}건 (이상 사실 {sum(r['anomaly'] for r in recs)}건), 메모 {len(memos)}건"]
     out += [f"- 열린 {m['kind']} {m['id']}: {m['text']}" for m in open_items]
+    cited = {r.get("source") for r in recs}
+    out += [f"- 계산 결과 {d['id']} ({d['lines']}줄{'' if d['id'] in cited else ', 증거로 쓰이지 않음'}): {d['what']}" for d in cf.derived.values()]
     out.append(f"- verdict.json: {'있음' if (case_dir / 'verdict.json').exists() else '없음'}")
     return "\n".join(out)
 
@@ -516,7 +600,13 @@ def validate(case_dir: Path, case: dict, report: Report) -> None:
         return
     for sid, s in cf.sources.items():
         if not cf.path(sid).is_file() or _sha256(cf.path(sid)) != s["sha256"]:
-            report.errors.append(f"sources/{s['path']}: changed or removed since ingest")
+            report.errors.append(f"{cf.rel(sid)}: changed or removed since {'it was computed' if s['kind'] == 'derived' else 'ingest'}")
+    # A computed result counts only if running its script again prints the same thing. Results nothing cites are not evidence.
+    cited = sorted({r.get("source") for r in cf.records()} & set(cf.derived), key=lambda d: int(d[1:]))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for did, err in zip(cited, pool.map(lambda d: _rederive(cf, d), cited)):
+            if err:
+                report.errors.append(f"computed result {did}: {err}")
 
     evidence, anomalies = {}, set()
     for raw in cf.records():

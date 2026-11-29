@@ -131,3 +131,54 @@ def test_sessions_recording_at_once_get_distinct_ids(case):
         ids = [i for batch in pool.map(one, range(40)) for i in batch]
     stored = [r["id"] for r in casefile.CaseFile(case).records()]
     assert len(ids) == 120 and sorted(ids, key=lambda i: int(i[1:])) == stored == [f"E{n}" for n in range(1, 121)]
+
+
+COUNT = "import csv\nrows = list(csv.DictReader(open('sources/calls.csv', encoding='utf-8')))\nprint('calls by Tom:', sum(r['caller'] == 'Tom' for r in rows))\n"
+
+
+def derive(case, code, name="count.py"):
+    (case / name).write_text(code, encoding="utf-8")
+    return casefile.derive(case, case / name, "how often Tom called")
+
+
+def test_a_computed_result_is_quoted_like_a_document_and_rerun_by_the_gate(case):
+    did, shown = derive(case, COUNT)
+    assert did == "D1" and "1| calls by Tom: 1" in shown
+    derived = item(kind="derived", speaker=None, reliability="high", quote="calls by Tom: 1")
+    assert record(case, "D1", derived | {"quote": "calls by Tom: 7"})[1]  # not what the script printed
+    assert "only for that" in record(case, "D1", derived | {"kind": "observation"})[1][0]
+    assert "only for that" in record(case, "tom#1", item(kind="derived", quote="I left at nine."))[1][0]
+    assert record(case, "D1", derived)[0] == ["E1"]
+    assert solve_with(case, extra=["E1"]).ok
+    assert casefile.CaseFile(case).location(casefile.CaseFile(case).records()[0]) == "casefile/derived/D1.txt:1"
+
+
+def solve_with(case, extra):
+    """The verdict of solve(), also resting on the evidence IDs in `extra` (which come first, so E2 and E3 are the usual pair)."""
+    assert record(case, "tom#1", item(quote="I never went near the office that night"))[0] == ["E2"]
+    assert record(case, "calls#1", item(kind="record", speaker=None, row=2, fields={"caller": "Tom"}, reliability="high", anomaly=True))[0] == ["E3"]
+    hyp = {"scenario": "s", "means": "m", "motive": "m", "opportunity": "o"}
+    v = {"case_id": "c-1", "method": "casefile", "answer": "a", "confidence": 0.7, "key_evidence": ["E3"],
+         "steps": [{"id": "S1", "kind": "fact", "claim": "Tom was at the harbor and called once", "evidence": ["E2", "E3", *extra]}],
+         "hypotheses": [hyp | {"option": "a", "supporting": ["E3"], "status": "leading", "likelihood": 0.7},
+                        hyp | {"option": "b", "status": "viable", "likelihood": 0.3}]}
+    (case / "verdict.json").write_text(json.dumps(v), encoding="utf-8")
+    return checks.validate(case, log=False)
+
+
+def test_the_gate_refuses_a_result_it_cannot_reproduce(case):
+    assert derive(case, "import os\nprint(os.urandom(8).hex())\n")[0] == "D1"
+    quote = (case / "casefile" / "derived" / "D1.txt").read_text(encoding="utf-8").strip()
+    assert record(case, "D1", item(kind="derived", speaker=None, quote=quote))[0] == ["E1"]
+    assert any("D1" in e and "prints something else" in e for e in solve_with(case, extra=["E1"]).errors)
+    # An uncited result is not evidence, so it is not re-run; an edited output is caught like an edited source.
+    assert derive(case, COUNT)[0] == "D2"
+    (case / "casefile" / "derived" / "D2.txt").write_text("calls by Tom: 9\n", encoding="utf-8")
+    assert any("D2.txt: changed or removed" in e for e in checks.validate(case, log=False).errors)
+
+
+def test_a_run_that_fails_or_dumps_the_table_is_not_kept(case):
+    assert "exit 1" in derive(case, "raise SystemExit(1)\n")[1]
+    assert "printed nothing" in derive(case, "pass\n")[1]
+    assert "at most" in derive(case, f"print('x\\n' * {casefile.DERIVE_LINES + 1})\n")[1]
+    assert casefile.CaseFile(case).derived == {}
