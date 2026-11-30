@@ -182,3 +182,28 @@ def test_a_run_that_fails_or_dumps_the_table_is_not_kept(case):
     assert "printed nothing" in derive(case, "pass\n")[1]
     assert "at most" in derive(case, f"print('x\\n' * {casefile.DERIVE_LINES + 1})\n")[1]
     assert casefile.CaseFile(case).derived == {}
+
+
+def test_an_image_is_reviewed_and_what_was_seen_is_marked_as_unchecked(case):
+    (case / "sources" / "map.png").write_bytes(b"\x89PNG not really an image")
+    casefile.ingest(case)
+    assert "Read tool" in casefile.read(case, "map#1")
+    seen = item(kind="visual", speaker=None, quote="the office is next to the harbor gate")
+    assert "only for that" in record(case, "map#1", seen | {"kind": "observation"})[1][0]
+    assert "only for that" in record(case, "tom#1", item(kind="visual", quote="I left at nine."))[1][0]
+    assert "what the image shows" in record(case, "map#1", seen | {"quote": " "})[1][0]
+    assert record(case, "map#1", seen)[0] == ["E1"]
+    report = solve_with(case, extra=["E1"])
+    assert report.ok and report.visual == ["E1"] and report.quotes == 2 and report.coverage["image"] == "1/1"
+    assert casefile.CaseFile(case).location(casefile.CaseFile(case).records()[0]) == "sources/map.png"
+    # The conclusion may use what was seen, but may not rest on it alone.
+    v = json.loads((case / "verdict.json").read_text(encoding="utf-8")) | {"key_evidence": ["E1"]}
+    (case / "verdict.json").write_text(json.dumps(v), encoding="utf-8")
+    assert any("rests only on evidence code cannot check" in e for e in checks.validate(case, log=False).errors)
+
+
+def test_an_image_nobody_looked_at_fails_the_gate(case):
+    (case / "sources" / "map.png").write_bytes(b"x")
+    casefile.ingest(case)
+    (case / "verdict.json").write_text("{}", encoding="utf-8")
+    assert any("unreviewed image segments: map#1" in e for e in checks.validate(case, log=False).errors)

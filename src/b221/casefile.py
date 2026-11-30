@@ -46,6 +46,7 @@ from .schema import Challenge, Hypothesis, Reliability, _Strict
 SEG_WORDS = 700  # a text segment closes once it holds this many words
 SEG_ROWS = 200
 TEXT_SUFFIXES = {".txt", ".md"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}  # maps, photos, scans: the detective looks at them; code cannot check what it reports
 DERIVE_SECONDS = 120  # a script that needs longer is doing too much in one go
 DERIVE_LINES = 400  # a result is a summary to quote from, not a copy of the table
 
@@ -53,12 +54,14 @@ DERIVE_LINES = 400  # a result is a summary to quote from, not a copy of the tab
 class Item(_Strict):
     """One piece of evidence as the detective submits it; code adds the ID and the location."""
 
-    kind: Literal["claim", "record", "observation", "derived", "common_knowledge"] = Field(
+    kind: Literal["claim", "record", "observation", "derived", "visual", "common_knowledge"] = Field(
         description="claim: something a person asserts (may be false). record: a system-logged row (call, badge, payment). "
         "observation: what an investigator or report found. derived: a result your script computed (segment is a "
-        "D-number from `b221 derive`). common_knowledge: a general fact not in the sources")
+        "D-number from `b221 derive`). visual: what you see in an image source (map, photo). "
+        "common_knowledge: a general fact not in the sources")
     quote: str | None = Field(None, description="Text sources and derived results: verbatim excerpt from the segment "
-                              "('...' joins fragments). common_knowledge: the general fact. Leave empty for table rows")
+                              "('...' joins fragments). visual: what the image shows, in your words. "
+                              "common_knowledge: the general fact. Leave empty for table rows")
     row: int | None = Field(None, description="Table sources: the row number shown by `b221 read`")
     fields: dict[str, str] = Field(default_factory=dict, description="Table sources: the cells you rely on, column -> value as shown")
     speaker: str | None = Field(None, description="Who asserts it — required for claims")
@@ -233,8 +236,11 @@ def _scan(case_dir: Path) -> dict:
             columns, count, offsets = _index_table(path)
             entry |= {"kind": "table", "units": count, "columns": columns}
             bounds = [(a, min(a + SEG_ROWS - 1, count)) for a in range(1, count + 1, SEG_ROWS)]
+        elif path.suffix.lower() in IMAGE_SUFFIXES:
+            entry |= {"kind": "image", "units": 1}
+            bounds = [(1, 1)]
         else:
-            raise ValueError(f"sources/{rel}: unsupported format {path.suffix!r} (text: .txt .md, table: .csv)")
+            raise ValueError(f"sources/{rel}: unsupported format {path.suffix!r} (text: .txt .md, table: .csv, image: .jpg .png)")
         sources.append(entry)
         for i, (a, b) in enumerate(bounds, start=1):
             # A table segment remembers where it starts in the file, so reading it does not parse the rows before it.
@@ -335,6 +341,8 @@ class CaseFile:
         path = self.rel(rec["source"])
         if rec.get("row") is not None:
             return f"{path} 행 {rec['row']}"
+        if not rec.get("lines"):
+            return path  # an image has no finer place to point at
         a, b = rec["lines"]
         return f"{path}:{a}" if a == b else f"{path}:{a}-{b}"
 
@@ -365,6 +373,8 @@ def locate(quote: str, lines: list[tuple[int, str]]) -> tuple[int, int] | None:
 def _ground(cf: CaseFile, item: dict, source_id: str, start: int, end: int) -> tuple[dict, str | None]:
     """Check one item against its source span. Returns (location fields, error)."""
     src = cf.sources[source_id]
+    if src["kind"] == "image":
+        return {}, None if (item.get("quote") or "").strip() else "visual evidence needs, in quote, what the image shows"
     if src["kind"] != "table":
         if not item.get("quote"):
             return {}, "text evidence needs a quote"
@@ -416,6 +426,8 @@ def record(case_dir: Path, batch_path: Path) -> tuple[list[str], list[str]]:
         else:
             if (item.kind == "derived") != (seg["id"] in cf.derived):
                 errors.append(f"{where}: kind 'derived' is for evidence quoted from a `b221 derive` result (segment D1, D2, …), and only for that")
+            if (item.kind == "visual") != (cf.sources[seg["source"]]["kind"] == "image"):
+                errors.append(f"{where}: kind 'visual' is for what you see in an image source, and only for that")
             loc, err = _ground(cf, data, seg["source"], seg["start"], seg["end"])
             if err:
                 errors.append(f"{where}: {err}")
@@ -521,6 +533,8 @@ def read(case_dir: Path, segment_id: str) -> str:
     head = f"# {segment_id} — {cf.rel(src['id'])} ({'rows' if src['kind'] == 'table' else 'lines'} {seg['start']}-{seg['end']} of {src['units']})"
     if src["kind"] == "derived":
         head += f"\n# computed: {cf.derived[segment_id]['what']}"
+    if src["kind"] == "image":
+        return f"# {segment_id} — {cf.rel(src['id'])} (image)\nOpen it with the Read tool: {cf.path(src['id']).resolve()}"
     if src["kind"] != "table":
         return "\n".join([head] + [f"{no:>5}| {text}" for no, text in cf.lines(seg["source"], seg["start"], seg["end"])])
     body = [f"row {n:>4} | " + " | ".join(f"{k}={v}" for k, v in row.items()) for n, row in enumerate(cf.rows(segment_id), start=seg["start"])]
@@ -575,7 +589,7 @@ def status(case_dir: Path) -> str:
             continue
         segs = [g["id"] for g in cf.by_source[s["id"]]]
         left = [g for g in segs if g not in reviewed]
-        unit = "줄" if s["kind"] == "text" else "행"
+        unit = {"text": "줄", "table": "행", "image": "장"}[s["kind"]]
         cols = f" 열: {', '.join(s['columns'])}" if s["kind"] == "table" else ""
         out.append(f"- {s['id']} ({s['kind']}, {s['units']}{unit}, sources/{s['path']}){cols} — 구간 {len(segs) - len(left)}/{len(segs)} 검토"
                    + (f", 남은 구간: {', '.join(left)}" if left else ""))
@@ -623,7 +637,10 @@ def validate(case_dir: Path, case: dict, report: Report) -> None:
         if r.kind == "common_knowledge":
             report.knowledge.append(r.id)
             continue
-        report.quotes += 1
+        if r.kind == "visual":
+            report.visual.append(r.id)
+        else:
+            report.quotes += 1
         if r.source not in cf.sources:
             err = f"unknown source {r.source!r}"
         else:
@@ -634,12 +651,14 @@ def validate(case_dir: Path, case: dict, report: Report) -> None:
             report.errors.append(f"evidence {r.id}: {err}")
 
     reviewed = cf.reviewed()
-    for kind in ("text", "table"):
+    for kind in ("text", "table", "image"):
         segs = [g["id"] for g in cf.segments.values() if cf.sources[g["source"]]["kind"] == kind]
+        if kind == "image" and not segs:
+            continue
         report.coverage[kind] = f"{sum(g in reviewed for g in segs)}/{len(segs)}"
-        # Documents are read in full; tables are queried, so partial coverage is reported, not refused.
-        if kind == "text" and (left := [g for g in segs if g not in reviewed]):
-            report.errors.append(f"unreviewed text segments: {', '.join(left)}")
+        # Documents and images are looked at in full; tables are queried, so partial coverage is reported, not refused.
+        if kind != "table" and (left := [g for g in segs if g not in reviewed]):
+            report.errors.append(f"unreviewed {kind} segments: {', '.join(left)}")
     for m in cf.memos():
         report.check_refs(f"memo {m['id']}", m["evidence"], set(evidence))
 
@@ -683,4 +702,7 @@ def validate(case_dir: Path, case: dict, report: Report) -> None:
     for ref in v.key_evidence:
         if ref in evidence and ref not in used:
             report.errors.append(f"verdict.key_evidence: {ref} is not used by any step leading to the conclusion")
+    if report.visual and all(evidence.get(ref) in ("visual", "common_knowledge") for ref in v.key_evidence):
+        report.errors.append("verdict.key_evidence: rests only on evidence code cannot check (what was seen in an image, "
+                             "common knowledge); name evidence quoted from a document, a table row or a computed result")
     check_hypotheses(v, options, set(evidence), anomalies, report, require_challenge=False)

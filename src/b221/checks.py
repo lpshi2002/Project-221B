@@ -52,6 +52,7 @@ class Report:
     ungrounded: list[str] = field(default_factory=list)
     dangling: list[str] = field(default_factory=list)
     knowledge: list[str] = field(default_factory=list)  # common_knowledge claims, not grounded in the text
+    visual: list[str] = field(default_factory=list)  # casefile: what the detective saw in an image; code cannot check it
     coverage: dict[str, str] = field(default_factory=dict)  # casefile: segments reviewed per source kind
     assumptions: int = 0  # casefile: assumption steps the conclusion rests on
 
