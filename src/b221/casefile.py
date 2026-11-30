@@ -592,7 +592,7 @@ def status(case_dir: Path) -> str:
         unit = {"text": "줄", "table": "행", "image": "장"}[s["kind"]]
         cols = f" 열: {', '.join(s['columns'])}" if s["kind"] == "table" else ""
         out.append(f"- {s['id']} ({s['kind']}, {s['units']}{unit}, sources/{s['path']}){cols} — 구간 {len(segs) - len(left)}/{len(segs)} 검토"
-                   + (f", 남은 구간: {', '.join(left)}" if left else ""))
+                   + (f", 남은 구간: {', '.join(left) if len(left) <= 12 else f'{left[0]} … {left[-1]} ({len(left)}개)'}" if left else ""))
     done = {m_id for m in memos for m_id in m["resolves"]}
     open_items = [m for m in memos if m["kind"] in ("question", "todo") and m["id"] not in done]
     out += ["", "## 사건 파일", f"- 증거 {len(recs)}건 (이상 사실 {sum(r['anomaly'] for r in recs)}건), 메모 {len(memos)}건"]
